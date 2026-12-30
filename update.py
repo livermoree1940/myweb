@@ -116,12 +116,16 @@ def get_stock_data(symbol: str, name: str) -> Optional[Dict[str, Any]]:
 def get_index_data_from_eastmoney(symbol: str, name: str) -> Optional[Dict[str, Any]]:
     """从东方财富网获取指数数据"""
     try:
-        if symbol.startswith('000'):
-            df_em = ak.stock_zh_index_spot_em(symbol="上证系列指数")
+        em_spot = getattr(ak, "index_zh_spot_em", None) or ak.stock_zh_index_spot_em
+        if symbol == '000985':
+            series = "中证系列指数"  # 中证全指属中证系列，代码虽以000开头
+        elif symbol.startswith('000'):
+            series = "上证系列指数"
         elif symbol.startswith('399'):
-            df_em = ak.stock_zh_index_spot_em(symbol="深证系列指数")
+            series = "深证系列指数"
         else:
-            df_em = ak.stock_zh_index_spot_em(symbol="中证系列指数")
+            series = "中证系列指数"
+        df_em = em_spot(symbol=series)
         
         index_data = df_em[df_em['代码'] == symbol]
         if not index_data.empty:
@@ -148,7 +152,7 @@ def get_index_data_from_eastmoney(symbol: str, name: str) -> Optional[Dict[str, 
 def get_index_data_from_sina(symbol: str, name: str) -> Optional[Dict[str, Any]]:
     """从新浪财经获取指数数据"""
     try:
-        df_sina = ak.stock_zh_index_spot_sina()
+        df_sina = (getattr(ak, 'index_zh_spot_sina', None) or ak.stock_zh_index_spot_sina)()
         sina_symbol = f"sh{symbol}" if symbol.startswith('000') else f"sz{symbol}"
         index_data_sina = df_sina[df_sina['代码'] == sina_symbol]
         
@@ -174,37 +178,47 @@ def get_index_data_from_sina(symbol: str, name: str) -> Optional[Dict[str, Any]]
 
 
 def get_index_data_from_history(symbol: str, name: str) -> Optional[Dict[str, Any]]:
-    """从历史数据接口获取指数数据"""
+    """从历史数据接口获取指数数据：中证官网 -> 新浪日K（带新鲜度校验）。"""
+    # 1) 中证指数官网（000985 等中证系列可用，数据新鲜）
     try:
-        df_daily = ak.stock_zh_index_daily(symbol=symbol)
-        
-        if 'date' in df_daily.columns:
-            latest_row = df_daily.iloc[-1]
-            previous_row = df_daily.iloc[-2]
-            price = round(latest_row['close'], 2)
-            prev_price = round(previous_row['close'], 2)
-        else:
-            latest_row = df_daily.iloc[-1]
-            previous_row = df_daily.iloc[-2]
-            price = round(latest_row[df_daily.columns[3]], 2)
-            prev_price = round(previous_row[df_daily.columns[3]], 2)
-        
-        change_data = calculate_price_change(price, prev_price)
-        
-        print(f"成功从历史数据接口获取{name}({symbol})数据")
-        return {
-            'name': name,
-            'symbol': symbol,
-            'price': price,
-            'prev_price': prev_price,
-            **change_data
-        }
+        csindex = getattr(ak, "index_hist_csindex", None)
+        if csindex is not None:
+            end = datetime.date.today()
+            start = end - datetime.timedelta(days=30)
+            df_cs = _with_retry(f"中证官网 {symbol}", lambda: csindex(
+                symbol=symbol, start_date=start.strftime("%Y%m%d"), end_date=end.strftime("%Y%m%d")))
+            if df_cs is not None and len(df_cs) >= 2:
+                close_col = '收盘' if '收盘' in df_cs.columns else 'close'
+                date_col = '日期' if '日期' in df_cs.columns else 'date'
+                latest_row, previous_row = df_cs.iloc[-1], df_cs.iloc[-2]
+                price = round(float(latest_row[close_col]), 2)
+                prev_price = round(float(previous_row[close_col]), 2)
+                print(f"成功从中证官网获取{name}({symbol})数据，数据日期 {latest_row[date_col]}")
+                return {'name': name, 'symbol': symbol, 'price': price,
+                        'prev_price': prev_price, **calculate_price_change(price, prev_price)}
+    except Exception as e:
+        print(f"从中证官网获取{name}({symbol})失败：{e}")
+    # 2) 新浪日K（需 sh/sz 前缀；接口更名兼容；列名 date/日期、close/收盘兼容）
+    try:
+        sina_daily = getattr(ak, "index_zh_daily_sina", None) or ak.stock_zh_index_daily
+        prefixed = f"sh{symbol}" if symbol.startswith('000') else f"sz{symbol}"
+        df_daily = _with_retry(f"新浪日K {symbol}", lambda: sina_daily(symbol=prefixed))
+        if df_daily is None or len(df_daily) < 2:
+            raise ValueError("新浪日K返回数据不足")
+        date_col = 'date' if 'date' in df_daily.columns else '日期'
+        close_col = 'close' if 'close' in df_daily.columns else '收盘'
+        latest_row, previous_row = df_daily.iloc[-1], df_daily.iloc[-2]
+        latest_date = pd.to_datetime(latest_row[date_col]).date()
+        if (datetime.date.today() - latest_date).days > 15:
+            raise ValueError(f"新浪日K数据过期（最新 {latest_date}），拒绝使用")
+        price = round(float(latest_row[close_col]), 2)
+        prev_price = round(float(previous_row[close_col]), 2)
+        print(f"成功从新浪日K获取{name}({symbol})数据，数据日期 {latest_date}")
+        return {'name': name, 'symbol': symbol, 'price': price,
+                'prev_price': prev_price, **calculate_price_change(price, prev_price)}
     except Exception as e:
         print(f"从历史数据接口获取{name}({symbol})失败：{e}")
     return None
-
-
-
 
 
 def get_index_data(symbol: str, name: str) -> Optional[Dict[str, Any]]:
