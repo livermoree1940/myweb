@@ -6,6 +6,7 @@ import requests
 import pandas as pd
 import numpy as np
 import os
+import time
 import glob
 from typing import Dict, List, Optional, Any
 import plotly.graph_objects as go
@@ -28,6 +29,56 @@ def calculate_price_change(current_price: float, previous_price: float) -> Dict[
     return {'change': change, 'change_pct': change_pct}
 
 
+def _with_retry(label, func, attempts=3):
+    """指数退避重试：2s、4s。全部失败抛最后一个异常。"""
+    last=None
+    for i in range(attempts):
+        try:
+            return func()
+        except Exception as e:
+            last=e
+            print(f"{label} 第{i+1}次失败：{e}")
+            if i<attempts-1:
+                time.sleep(2**(i+1))
+    raise last
+
+
+def _normalize_hist_df(df):
+    """把新浪/腾讯日K列名统一成东财口径。"""
+    rename={'date':'日期','open':'开盘','close':'收盘','high':'最高','low':'最低','volume':'成交量','amount':'成交额'}
+    df=df.rename(columns={k:v for k,v in rename.items() if k in df.columns})
+    for col in ['成交量','成交额']:
+        if col not in df.columns:
+            df[col]=0
+    return df
+
+
+def fetch_stock_hist_df(symbol: str) -> pd.DataFrame:
+    """个股日K：东财主源（重试3次）-> 新浪备源 -> 腾讯备源。"""
+    prefixed=('sh' if symbol.startswith(('6','9')) else 'sz')+symbol
+    em_func=getattr(ak, "stock_zh_a_hist_em", None) or ak.stock_zh_a_hist
+    try:
+        df=_with_retry(f"东财 {symbol}", lambda: em_func(symbol=symbol, period="daily", adjust=""))
+        if df is not None and len(df)>=2:
+            return df
+        raise ValueError("东财返回数据不足")
+    except Exception as e:
+        print(f"东财源失败，切新浪备源：{e}")
+    try:
+        df=_with_retry(f"新浪 {symbol}", lambda: (ak.stock_zh_a_hist_sina(symbol=prefixed, adjust="") if hasattr(ak, "stock_zh_a_hist_sina") else ak.stock_zh_a_daily(symbol=prefixed, adjust="")))
+        if df is not None and len(df)>=2:
+            print(f"成功从新浪备源获取 {symbol} 日K {len(df)} 行")
+            return _normalize_hist_df(df)
+        raise ValueError("新浪返回数据不足")
+    except Exception as e:
+        print(f"新浪备源失败，切腾讯备源：{e}")
+    df=_with_retry(f"腾讯 {symbol}", lambda: ak.stock_zh_a_hist_tx(symbol=prefixed, adjust=""))
+    if df is None or len(df)<2:
+        raise ValueError("腾讯返回数据不足")
+    print(f"成功从腾讯备源获取 {symbol} 日K {len(df)} 行")
+    return _normalize_hist_df(df)
+
+
 def get_stock_data(symbol: str, name: str) -> Optional[Dict[str, Any]]:
     """获取股票数据
     
@@ -39,7 +90,7 @@ def get_stock_data(symbol: str, name: str) -> Optional[Dict[str, Any]]:
         包含股票信息的字典，如果获取失败则返回None
     """
     try:
-        df = ak.stock_zh_a_hist(symbol=symbol, period="daily", adjust="")
+        df = fetch_stock_hist_df(symbol)
         latest_row = df.iloc[-1]
         previous_row = df.iloc[-2]
         
@@ -198,7 +249,7 @@ def get_baidu_kline_data(code: str, is_futures: bool) -> Optional[pd.DataFrame]:
         f_type = "true" if is_futures else "false"
         url = f"https://finance.pae.baidu.com/selfselect/getstockquotation?all=1&code={code}&isIndex={not is_futures}&isBk=false&isBlock=false&isFutures={f_type}&isStock=false&newFormat=1&ktype=1&market_type=ab&group=quotation_futures_kline&finClientType=pc"
         
-        response = requests.get(url, headers=API_CONFIG['headers'], timeout=API_CONFIG['timeout'])
+        response = _with_retry(f'百度 {code}', lambda: requests.get(url, headers=API_CONFIG['headers'], timeout=API_CONFIG['timeout']))
         response.raise_for_status()
         res_json = response.json()
         
@@ -606,7 +657,7 @@ def get_recent_trading_days_data(symbol: str, name: str, days: int = 20) -> Opti
         包含最近交易日数据的列表
     """
     try:
-        df = ak.stock_zh_a_hist(symbol=symbol, period="daily", adjust="")
+        df = fetch_stock_hist_df(symbol)
         # 获取最近N个交易日的数据
         recent_data = []
         
@@ -667,7 +718,7 @@ def create_stock_kline_chart(symbol: str, name: str, days: int = 180) -> str:
         生成的HTML图表字符串
     """
     try:
-        df = ak.stock_zh_a_hist(symbol=symbol, period="daily", adjust="")
+        df = fetch_stock_hist_df(symbol)
         
         # 获取最近N个交易日的数据
         start_idx = max(0, len(df) - days)
